@@ -40,7 +40,13 @@ const CREATION_MARKERS: &[(&str, &[&str])] = &[
     ),
     (
         "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
-        &["Instruction: Create"],
+        // Pump.fun's program upgrade renamed the launch instruction:
+        // live traffic emits "Instruction: CreateV2" (Create is the legacy
+        // name, kept for older program deployments). Suffix-exact matching
+        // still excludes CPI noise like CreateAtaWithCloseAuthority, and
+        // launch-and-buy wrappers (CreateCoinAndBuyBondingCurveV3) show up
+        // through the pump.fun CreateV2 CPI they invoke.
+        &["Instruction: Create", "Instruction: CreateV2"],
     ),
     (
         "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
@@ -313,6 +319,21 @@ mod tests {
             subscription_id: 0,
         };
         assert!(to_launch_event(real_create).is_some());
+
+        // Post-upgrade pump.fun: the launch instruction is CreateV2.
+        // Without this marker the listener sees zero launches and the
+        // graduation chain can never link (caught by the sniff example).
+        let create_v2 = LogNotification {
+            signature: "sig".into(),
+            slot: 3,
+            program: pump.into(),
+            logs: vec![
+                "Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P invoke [1]".into(),
+                "Program log: Instruction: CreateV2".into(),
+            ],
+            subscription_id: 0,
+        };
+        assert!(to_launch_event(create_v2).is_some());
     }
 
     #[test]

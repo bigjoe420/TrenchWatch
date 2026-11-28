@@ -60,8 +60,10 @@ pub fn run() -> anyhow::Result<()> {
             let (status_tx, status_rx) = watch::channel(listener::ListenerStatus::Connecting);
             let dropped = Arc::new(AtomicU64::new(0));
 
-            let alerts_config = alerts::SharedAlertConfig::new(Mutex::new(config.alerts.clone()));
-            let alerts = Arc::new(alerts::Alerts::new(alerts_config, app.handle().clone()));
+            // The alert stage reads the SAME shared config the wizard/settings
+            // commands mutate — a startup-time clone here would never see a
+            // first-run wizard's webhooks (the M5 silent-blindness bug).
+            let alerts = Arc::new(alerts::Alerts::new(shared_config.clone(), app.handle().clone()));
 
             // Paid enrichment budget: the meter ALWAYS exists so a key saved
             // later (wizard or Settings) applies live — `enabled()` reflects

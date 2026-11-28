@@ -17,9 +17,13 @@ use tauri_plugin_notification::NotificationExt;
 use crate::config::AlertConfig;
 use crate::risk::{Graduation, LaunchAnalysis, Severity};
 
-/// In-memory alert configuration; the settings panel updates this live and
-/// persists to `config.toml` at the same time.
-pub type SharedAlertConfig = std::sync::Arc<Mutex<AlertConfig>>;
+/// The *shared* app config (same `Arc<Mutex<Config>>` the wizard/settings
+/// commands update live and persist to `config.toml`). The alert engine
+/// reads `config.alerts` on every notify — holding a startup-time clone
+/// here silently blinds the stage to wizard-saved webhooks on a first run
+/// (config is empty at launch, the wizard fills it in, and the clone never
+/// sees the update: no error, just no alerts).
+pub type SharedAlertConfig = std::sync::Arc<Mutex<crate::config::Config>>;
 
 const DEDUPE_CAP: usize = 10_000;
 
@@ -52,7 +56,7 @@ impl Alerts {
     /// Evaluate one analysis and fire every configured channel that qualifies.
     pub async fn notify(&self, analysis: &LaunchAnalysis) {
         let config = match self.config.lock() {
-            Ok(config) => config.clone(),
+            Ok(shared) => shared.alerts.clone(),
             Err(_) => return,
         };
         if !should_alert(analysis, &config) {
@@ -138,7 +142,7 @@ impl Alerts {
     /// is a lifecycle event, not a verdict.
     pub async fn notify_graduation(&self, analysis: &LaunchAnalysis) {
         let config = match self.config.lock() {
-            Ok(config) => config.clone(),
+            Ok(shared) => shared.alerts.clone(),
             Err(_) => return,
         };
         if !config.graduation_alerts {
