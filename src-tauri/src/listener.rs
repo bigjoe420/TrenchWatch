@@ -45,8 +45,14 @@ const CREATION_MARKERS: &[(&str, &[&str])] = &[
         // name, kept for older program deployments). Suffix-exact matching
         // still excludes CPI noise like CreateAtaWithCloseAuthority, and
         // launch-and-buy wrappers (CreateCoinAndBuyBondingCurveV3) show up
-        // through the pump.fun CreateV2 CPI they invoke.
-        &["Instruction: Create", "Instruction: CreateV2"],
+        // through the pump.fun CreateV2 CPI they invoke. Moonshot tokens
+        // enter pump.fun custody via "Instruction: Migrate" — without it
+        // their entire life cycle is invisible to the listener.
+        &[
+            "Instruction: Create",
+            "Instruction: CreateV2",
+            "Instruction: Migrate",
+        ],
     ),
     (
         "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
@@ -143,6 +149,17 @@ fn label_for(program: &str) -> &'static str {
         .unwrap_or("unknown program")
 }
 
+/// A Moonshot migration is a custody transfer, not a fresh launch — the UI
+/// and the dashboard filters should say so.
+const MOONSHOT_MIGRATION_MARKER: &str = "Instruction: Migrate";
+
+fn is_moonshot_migration(program: &str, logs: &[String]) -> bool {
+    program == PUMPFUN_PROGRAM
+        && logs
+            .iter()
+            .any(|log| log.trim_end().ends_with(MOONSHOT_MIGRATION_MARKER))
+}
+
 /// Convert a raw notification into a launch event, applying the
 /// pool-creation filter. Public so the `sniff` example uses the exact same
 /// logic as the shipped listener (one filter, not two).
@@ -154,10 +171,15 @@ pub fn to_launch_event(notification: LogNotification) -> Option<LaunchEvent> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    let program_label = if is_moonshot_migration(&notification.program, &notification.logs) {
+        format!("{} (Moonshot migration)", label_for(&notification.program))
+    } else {
+        label_for(&notification.program).to_string()
+    };
     Some(LaunchEvent {
         signature: notification.signature,
         slot: notification.slot,
-        program_label: label_for(&notification.program).to_string(),
+        program_label,
         program: notification.program,
         logs: notification.logs,
         detected_unix_ms,
@@ -334,6 +356,42 @@ mod tests {
             subscription_id: 0,
         };
         assert!(to_launch_event(create_v2).is_some());
+    }
+
+    #[test]
+    fn moonshot_migration_is_a_launch_event_with_its_own_label() {
+        // Moonshot tokens enter pump.fun custody through the Migrate
+        // instruction, not Create/CreateV2. The listener must see them (the
+        // token's whole life cycle — launch receipt, later graduation — is
+        // otherwise invisible to us) and must label them as what they are:
+        // a migration, not a fresh launch.
+        let pump = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
+        let migrate = LogNotification {
+            signature: "sig".into(),
+            slot: 4,
+            program: pump.into(),
+            logs: vec![
+                "Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P invoke [1]".into(),
+                "Program log: Instruction: Migrate".into(),
+            ],
+            subscription_id: 0,
+        };
+        let event = to_launch_event(migrate).expect("migration is a launch event");
+        assert_eq!(event.program, pump);
+        assert!(event.program_label.contains("Moonshot"), "label says migration: {}", event.program_label);
+
+        // A failed migration created no pool — same rule as every marker.
+        let reverted = LogNotification {
+            signature: "sig".into(),
+            slot: 5,
+            program: pump.into(),
+            logs: vec![
+                "Program log: Instruction: Migrate".into(),
+                "Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P failed: custom program error: 0x1".into(),
+            ],
+            subscription_id: 0,
+        };
+        assert!(to_launch_event(reverted).is_none());
     }
 
     #[test]
