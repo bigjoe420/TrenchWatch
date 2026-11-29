@@ -1,6 +1,6 @@
 [package]
 name = "trenchwatch"
-version = "0.1.3"
+version = "0.1.4"
 description = "Real-time Solana launch monitor with explainable rug-pull risk scoring"
 authors = ["TrenchWatch contributors"]
 license = "MIT"
