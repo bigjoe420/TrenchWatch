@@ -99,11 +99,14 @@ pub struct HolderSnapshot {
     pub amount_raw: u64,
 }
 
-/// Everything the live signals need, fetched once per launch.
+/// Everything the live signals need, fetched once per launch. `mint` is the
+/// decoded mint account when the built-in parser can read it; `None` means
+/// the account exists (or existed) but uses a layout we cannot decode — the
+/// mint-dependent signals then report not-assessed instead of going silent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnalysisInput {
     pub mint_address: String,
-    pub mint: MintAccount,
+    pub mint: Option<MintAccount>,
     pub holders: Vec<HolderSnapshot>,
     /// The signer that paid for the creation tx (the deployer), when the
     /// parsed tx identifies one. Drives the local reputation signal (S4).
@@ -157,8 +160,11 @@ fn launchpad_name(authority: &str) -> Option<&'static str> {
 }
 
 fn assess_authorities(input: &AnalysisInput, context: &AnalysisContext<'_>) -> Option<RiskFlag> {
-    let mint_authority = input.mint.mint_authority.as_deref();
-    let freeze_authority = input.mint.freeze_authority.as_deref();
+    let Some(mint) = &input.mint else {
+        return None; // enrich records the not_assessed reason
+    };
+    let mint_authority = mint.mint_authority.as_deref();
+    let freeze_authority = mint.freeze_authority.as_deref();
 
     let mint_launchpad = mint_authority.and_then(launchpad_name);
     let freeze_launchpad = freeze_authority.and_then(launchpad_name);
@@ -228,7 +234,7 @@ fn assess_authorities(input: &AnalysisInput, context: &AnalysisContext<'_>) -> O
             "mint_authority": mint_authority,
             "freeze_authority": freeze_authority,
             "launchpad_custody": mint_launchpad.or(freeze_launchpad),
-            "supply_ui": input.mint.supply_raw as f64 / 10f64.powi(i32::from(input.mint.decimals)),
+            "supply_ui": mint.supply_raw as f64 / 10f64.powi(i32::from(mint.decimals)),
         }),
         field_guide_ref: SignalKind::MintFreezeAuthority
             .field_guide_anchor()
@@ -239,7 +245,10 @@ fn assess_authorities(input: &AnalysisInput, context: &AnalysisContext<'_>) -> O
 }
 
 fn assess_concentration(input: &AnalysisInput, context: &AnalysisContext<'_>) -> Option<RiskFlag> {
-    if input.holders.is_empty() || input.mint.supply_raw == 0 {
+    let Some(mint) = &input.mint else {
+        return None; // enrich records the not_assessed reason
+    };
+    if input.holders.is_empty() || mint.supply_raw == 0 {
         return None; // enrich records the not_assessed reason
     }
     let total: f64 = input
@@ -253,8 +262,8 @@ fn assess_concentration(input: &AnalysisInput, context: &AnalysisContext<'_>) ->
         .take(10)
         .map(|holder| holder.amount_raw as f64)
         .sum();
-    let top10_pct = (top10 / input.mint.supply_raw as f64) * 100.0;
-    let largest_pct = total.max(1.0) / input.mint.supply_raw as f64 * 100.0;
+    let top10_pct = (top10 / mint.supply_raw as f64) * 100.0;
+    let largest_pct = total.max(1.0) / mint.supply_raw as f64 * 100.0;
 
     if top10_pct <= TOP10_WARN_PCT {
         return None;
@@ -280,7 +289,7 @@ fn assess_concentration(input: &AnalysisInput, context: &AnalysisContext<'_>) ->
             "largest_account_pct_of_supply": largest_pct,
             "largest_accounts": input.holders.iter().take(10).map(|holder| json!({
                 "address": holder.address,
-                "pct_of_supply": holder.amount_raw as f64 / input.mint.supply_raw as f64 * 100.0,
+                "pct_of_supply": holder.amount_raw as f64 / mint.supply_raw as f64 * 100.0,
             })).collect::<Vec<_>>(),
         }),
         field_guide_ref: SignalKind::HolderConcentration
@@ -444,16 +453,38 @@ pub fn assess_with_history(
 
     match input {
         Some(input) => {
-            if let Some(flag) = assess_authorities(input, context) {
-                flags.push(flag);
-            }
-            if input.holders.is_empty() {
-                not_assessed.push(NotAssessed {
-                    signal: SignalKind::HolderConcentration,
-                    reason: "endpoint returned no token accounts for this mint".to_string(),
-                });
-            } else if let Some(flag) = assess_concentration(input, context) {
-                flags.push(flag);
+            match &input.mint {
+                Some(_) => {
+                    if let Some(flag) = assess_authorities(input, context) {
+                        flags.push(flag);
+                    }
+                    if input.holders.is_empty() {
+                        not_assessed.push(NotAssessed {
+                            signal: SignalKind::HolderConcentration,
+                            reason: "endpoint returned no token accounts for this mint"
+                                .to_string(),
+                        });
+                    } else if let Some(flag) = assess_concentration(input, context) {
+                        flags.push(flag);
+                    }
+                }
+                None => {
+                    // The mint account could not be decoded (layout newer
+                    // than the built-in parser, or the account is gone): say
+                    // exactly that instead of pretending to have assessed.
+                    not_assessed.push(NotAssessed {
+                        signal: SignalKind::MintFreezeAuthority,
+                        reason: "mint account could not be decoded — mint and \
+                                 freeze authorities unknown"
+                            .to_string(),
+                    });
+                    not_assessed.push(NotAssessed {
+                        signal: SignalKind::HolderConcentration,
+                        reason: "mint supply undecodable, so holder \
+                                 concentration cannot be computed"
+                            .to_string(),
+                    });
+                }
             }
         }
         None => {
@@ -491,6 +522,14 @@ pub fn assess_with_history(
     }
 
     not_assessed.extend(extra_not_assessed);
+    // One entry per signal: a caller-supplied reason is more specific than
+    // the generic ones pushed above, so it wins on collision.
+    let mut deduped: Vec<NotAssessed> = Vec::with_capacity(not_assessed.len());
+    for entry in not_assessed {
+        deduped.retain(|kept| kept.signal != entry.signal);
+        deduped.push(entry);
+    }
+    let not_assessed = deduped;
 
     LaunchAnalysis {
         signature: context.signature.to_string(),
@@ -538,7 +577,7 @@ mod tests {
     fn input(mint: MintAccount, holders: Vec<HolderSnapshot>) -> AnalysisInput {
         AnalysisInput {
             mint_address: "mint111".to_string(),
-            mint,
+            mint: Some(mint),
             holders,
             dev_wallet: None,
         }
@@ -750,5 +789,32 @@ mod tests {
             .find(|entry| entry.signal == SignalKind::DevRepeatLauncher)
             .expect("first-seen not-assessed entry");
         assert!(entry.reason.contains("first-seen"));
+    }
+
+    #[test]
+    fn undecodable_mint_still_assesses_wallet_history_and_keeps_receipts() {
+        // The mint account exists on-chain but uses a layout we cannot
+        // decode (e.g. Token-2022 extensions on an exotic program): the two
+        // mint-dependent signals must say so explicitly while everything
+        // else — mint address, deployer, wallet reputation — still lands.
+        let input = AnalysisInput {
+            mint_address: "mint111".to_string(),
+            mint: None,
+            holders: vec![holder(10)],
+            dev_wallet: Some("RepeatDev111".to_string()),
+        };
+        let history = vec![prior(Severity::Critical)];
+        let analysis = assess_with_history(Some(&input), &context(), &history, vec![]);
+        let skipped: Vec<SignalKind> = analysis.not_assessed.iter().map(|n| n.signal).collect();
+        assert!(skipped.contains(&SignalKind::MintFreezeAuthority));
+        assert!(skipped.contains(&SignalKind::HolderConcentration));
+        let flag = analysis
+            .flags
+            .iter()
+            .find(|flag| flag.signal == SignalKind::DevRepeatLauncher)
+            .expect("dev history flag");
+        assert_eq!(flag.severity, Severity::Warn);
+        assert_eq!(analysis.mint.as_deref(), Some("mint111"));
+        assert_eq!(analysis.dev_wallet.as_deref(), Some("RepeatDev111"));
     }
 }

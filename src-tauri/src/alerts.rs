@@ -364,12 +364,12 @@ mod tests {
     fn analysis_with(severity: Severity) -> LaunchAnalysis {
         let input = AnalysisInput {
             mint_address: "mint111".to_string(),
-            mint: MintAccount {
+            mint: Some(MintAccount {
                 supply_raw: 1_000_000_000_000,
                 decimals: 6,
                 mint_authority: Some("auth".to_string()),
                 freeze_authority: None,
-            },
+            }),
             holders: vec![HolderSnapshot {
                 address: "holder".to_string(),
                 amount_raw: 500_000,

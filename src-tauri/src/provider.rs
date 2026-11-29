@@ -102,22 +102,34 @@ pub struct MintAccount {
 
 #[derive(Debug, Error)]
 pub enum MintParseError {
-    #[error("mint account data is {0} bytes; expected 82 (SPL token layout)")]
+    #[error("mint account data is {0} bytes; expected at least 82 (SPL token layout)")]
     BadLength(usize),
     #[error("mint account is not initialized")]
     NotInitialized,
 }
 
-/// Decode an 82-byte SPL token mint. Hand-rolled (no spl-token dep) — the
-/// layout is part of the teaching value, and one less dependency is one
-/// less supply-chain surface.
+/// Length of the base SPL mint layout. Token-2022 mints (pump.fun's CreateV2
+/// launches among them) keep this exact layout at the front of the account
+/// and append extension TLVs after it, so a mint is `>= 82` bytes.
+const SPL_MINT_BASE_LEN: usize = 82;
+/// Length of the classic SPL *token account* layout. Callers pass addresses
+/// taken from token-balance mint fields, but a stray account must never read
+/// back as a mint, so the classic account length is refused outright.
+const SPL_TOKEN_ACCOUNT_LEN: usize = 165;
+
+/// Decode an SPL token mint. Hand-rolled (no spl-token dep) — the layout is
+/// part of the teaching value, and one less dependency is one less
+/// supply-chain surface. Accepts Token-2022 mints: their base fields sit at
+/// the same offsets, with extensions trailing (their owner program,
+/// `TokenzQdB…`, is what actually distinguishes them on-chain).
 pub fn parse_mint_account(data: &[u8]) -> Result<MintAccount, MintParseError> {
-    if data.len() != 82 {
+    if data.len() < SPL_MINT_BASE_LEN || data.len() == SPL_TOKEN_ACCOUNT_LEN {
         return Err(MintParseError::BadLength(data.len()));
     }
     if data[45] == 0 {
         return Err(MintParseError::NotInitialized);
     }
+    let base = &data[..SPL_MINT_BASE_LEN];
     let authority = |tag: u8, key: &[u8]| {
         if tag == 0 {
             None
@@ -127,14 +139,12 @@ pub fn parse_mint_account(data: &[u8]) -> Result<MintAccount, MintParseError> {
         }
     };
     Ok(MintAccount {
-        supply_raw: u64::from_le_bytes(
-            data[36..44]
-                .try_into()
-                .map_err(|_| MintParseError::BadLength(data.len()))?,
-        ),
-        decimals: data[44],
-        mint_authority: authority(data[0], &data[4..36]),
-        freeze_authority: authority(data[46], &data[47..79]),
+        supply_raw: u64::from_le_bytes(base[36..44].try_into().map_err(
+            |_| MintParseError::BadLength(data.len()),
+        )?),
+        decimals: base[44],
+        mint_authority: authority(base[0], &base[4..36]),
+        freeze_authority: authority(base[46], &base[47..79]),
     })
 }
 
@@ -683,6 +693,18 @@ impl ChainProvider for WsProvider {
     }
 }
 
+/// Real Token-2022 mint account (mainnet, pump.fun CreateV2 launch,
+/// 395 bytes with metadata extensions). Used as a parser fixture.
+#[cfg(test)]
+const TOKEN2022_MINT_B64: &str = concat!(
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACNSf0aBwAGAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAARIAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPY78aymVACSg9YK7Zze",
+    "dnLZdOmfKthRS0V1/Y7DFkd/EwCdAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA9jvxrKZUAJKD1grtnN52ctl0",
+    "6Z8q2FFLRXX9jsMWR38GAAAAbGFwdG9wBAAAAGxwdHBDAAAAaHR0cHM6Ly9pcGZzLmlvL2lwZnMvUW1kRG5XZlN1cmF1NzI0",
+    "bnF5OTZ0VU5ORWFFWmNYSDhTYUdkREQzZnQ1R3NHcQAAAAA=",
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,4 +827,49 @@ mod tests {
         assert!(meter.log_cap_once());
         assert!(!meter.log_cap_once());
     }
+
+    #[test]
+    fn token_2022_mint_with_extensions_parses_base_layout() {
+        use base64::Engine;
+        // Real mainnet pump.fun CreateV2 mint (395 bytes, Token-2022 with
+        // metadata extensions; authorities revoked, supply 2e15, decimals 6).
+        // The base SPL layout sits at the front of the account data; the
+        // extensions after byte 82 must not disqualify the parse.
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(TOKEN2022_MINT_B64)
+            .expect("fixture decodes");
+        assert_eq!(data.len(), 395);
+        let mint = parse_mint_account(&data).expect("token-2022 mint parses");
+        assert_eq!(mint.supply_raw, 2_000_000_000_000_000);
+        assert_eq!(mint.decimals, 6);
+        assert_eq!(mint.mint_authority, None);
+        assert_eq!(mint.freeze_authority, None);
+    }
+
+    #[test]
+    fn token_2022_mint_with_freeze_authority_reads_it() {
+        // Same layout, but the freeze COption tag is set — the authority key
+        // must decode from the classic offset regardless of trailing data.
+        let mut data = vec![0u8; 395];
+        data[36..44].copy_from_slice(&1_000_000u64.to_le_bytes());
+        data[44] = 6;
+        data[45] = 1; // initialized
+        data[46] = 1; // freeze authority present
+        data[47..79].fill(0x01);
+        let mint = parse_mint_account(&data).expect("parses");
+        assert_eq!(mint.freeze_authority.as_deref(), Some("4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi"));
+    }
+
+    #[test]
+    fn classic_token_account_layout_is_not_a_mint() {
+        // A classic SPL token account is 165 bytes; its first 82 bytes can
+        // look superficially mint-like. It must never parse as a mint.
+        let mut data = vec![0u8; 165];
+        data[0] = 1;
+        data[36..44].copy_from_slice(&1_000_000u64.to_le_bytes());
+        data[44] = 6;
+        data[45] = 1;
+        assert!(parse_mint_account(&data).is_err());
+    }
 }
+

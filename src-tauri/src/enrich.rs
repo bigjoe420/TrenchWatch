@@ -7,7 +7,7 @@
 use serde_json::Value;
 
 use crate::listener::LaunchEvent;
-use crate::provider::{ChainProvider, WsProvider};
+use crate::provider::ChainProvider;
 use crate::risk::{self, AnalysisInput, HolderSnapshot, LaunchAnalysis, NotAssessed, PriorLaunch};
 
 /// One analysis pass plus whether the provider still looks healthy
@@ -17,19 +17,21 @@ pub struct EnrichmentOutcome {
     pub provider_ok: bool,
 }
 
-/// Identify the token mint created by a pool-creation transaction: the first
+/// Identify the token mint a pool-creation transaction concerns: the first
 /// token balance that appears in `postTokenBalances` without a matching
-/// `preTokenBalances` entry.
+/// `preTokenBalances` entry. Falls back to any non-WSOL mint the tx touched
+/// in either direction — a graduation migration moves the token between the
+/// bonding curve and the new pool vault inside the one tx, so the mint is
+/// never "new" there.
 /// The SPL wrapped-SOL mint. Pool creation always moves WSOL (rent, seed
 /// liquidity), so it shows up as a "new" balance in the creation tx — it
 /// is never the token being launched.
 const WRAPPED_SOL_MINT: &str = "So11111111111111111111111111111111111111112";
 
-fn extract_new_mint(transaction: &Value) -> Option<String> {
-    let meta = transaction.get("meta")?;
-    let post = meta.get("postTokenBalances")?.as_array()?;
-    let pre_mints: Vec<&str> = meta
-        .get("preTokenBalances")
+fn balance_mints<'a>(transaction: &'a Value, key: &str) -> Vec<&'a str> {
+    transaction
+        .get("meta")
+        .and_then(|meta| meta.get(key))
         .and_then(Value::as_array)
         .map(|entries| {
             entries
@@ -37,11 +39,31 @@ fn extract_new_mint(transaction: &Value) -> Option<String> {
                 .filter_map(|entry| entry.get("mint").and_then(Value::as_str))
                 .collect()
         })
-        .unwrap_or_default();
-    post.iter()
-        .filter_map(|entry| entry.get("mint").and_then(Value::as_str))
-        .find(|mint| !pre_mints.contains(mint) && *mint != WRAPPED_SOL_MINT)
+        .unwrap_or_default()
+}
+
+fn extract_new_mint(transaction: &Value) -> Option<String> {
+    let post_mints: Vec<&str> = balance_mints(transaction, "postTokenBalances");
+    let pre_mints: Vec<&str> = balance_mints(transaction, "preTokenBalances");
+    post_mints
+        .iter()
+        .copied()
+        .find(|mint| !pre_mints.contains(mint) && **mint != *WRAPPED_SOL_MINT)
         .map(str::to_string)
+}
+
+/// Post-only mint first (a true launch); otherwise the first non-WSOL mint
+/// the transaction touched — for migration txs that is the graduating token.
+fn identify_token_mint(transaction: &Value) -> Option<String> {
+    extract_new_mint(transaction).or_else(|| {
+        let post = balance_mints(transaction, "postTokenBalances");
+        let pre = balance_mints(transaction, "preTokenBalances");
+        post.iter()
+            .chain(pre.iter())
+            .copied()
+            .find(|mint| **mint != *WRAPPED_SOL_MINT)
+            .map(str::to_string)
+    })
 }
 
 /// Identify the wallet that paid for the creation tx (the deployer): the
@@ -66,7 +88,7 @@ fn extract_signer(transaction: &Value) -> Option<String> {
 }
 
 pub async fn analyze_launch(
-    provider: &mut WsProvider,
+    provider: &mut impl ChainProvider,
     event: &LaunchEvent,
     now_unix_ms: u64,
     wallet_history: &(dyn Fn(&str) -> Vec<PriorLaunch> + Sync),
@@ -81,11 +103,14 @@ pub async fn analyze_launch(
         Ok(tx) => tx,
         Err(error) => {
             tracing::warn!(%error, signature = %event.signature, "getTransaction failed");
-            let mut analysis = risk::assess(None, &context, vec![]);
-            analysis.not_assessed.push(NotAssessed {
-                signal: risk::SignalKind::HolderConcentration,
-                reason: format!("endpoint error while reading the creation transaction: {error}"),
-            });
+            let analysis = risk::assess(
+                None,
+                &context,
+                vec![NotAssessed {
+                    signal: risk::SignalKind::HolderConcentration,
+                    reason: format!("endpoint error while reading the creation transaction: {error}"),
+                }],
+            );
             return EnrichmentOutcome {
                 analysis,
                 provider_ok: false,
@@ -102,29 +127,23 @@ pub async fn analyze_launch(
 
     let signer = extract_signer(&tx);
 
-    let Some(mint_address) = extract_new_mint(&tx) else {
+    let Some(mint_address) = identify_token_mint(&tx) else {
         return EnrichmentOutcome {
             analysis: risk::assess(None, &context, vec![]),
             provider_ok: true,
         };
     };
 
+    // An unreadable mint account (layout newer than the built-in parser,
+    // account pruned, transient endpoint failure) downgrades the two
+    // mint-dependent signals to not-assessed — it never discards the rest
+    // of the analysis, and it is not a transport failure.
     let mint = match provider.get_mint(&mint_address).await {
         Ok(mint) => mint,
         Err(error) => {
-            tracing::warn!(%error, %mint_address, "getAccountInfo(mint) failed");
-            return EnrichmentOutcome {
-                analysis: risk::assess(None, &context, vec![]),
-                provider_ok: false,
-            };
+            tracing::warn!(%error, %mint_address, "getAccountInfo(mint) unreadable; partial analysis");
+            None
         }
-    };
-
-    let Some(mint) = mint else {
-        return EnrichmentOutcome {
-            analysis: risk::assess(None, &context, vec![]),
-            provider_ok: true,
-        };
     };
 
     let holders = provider
@@ -233,5 +252,141 @@ mod tests {
     fn no_signer_without_transaction_body() {
         let tx = json!({ "meta": {} });
         assert!(extract_signer(&tx).is_none());
+    }
+
+    #[test]
+    fn identify_prefers_the_mint_that_appears_post_only() {
+        let tx = json!({
+            "meta": {
+                "preTokenBalances": [
+                    { "mint": "SoMeOldMint111", "uiTokenAmount": {} }
+                ],
+                "postTokenBalances": [
+                    { "mint": "SoMeOldMint111", "uiTokenAmount": {} },
+                    { "mint": "NewMint111", "uiTokenAmount": {} }
+                ]
+            }
+        });
+        assert_eq!(identify_token_mint(&tx).as_deref(), Some("NewMint111"));
+    }
+
+    #[test]
+    fn identify_finds_the_token_in_a_graduation_migration_tx() {
+        // A PumpSwap pool creation that migrates an existing pump.fun token
+        // moves the bonding curve's balance into the new pool vault inside
+        // the one transaction: the mint shows up in BOTH pre and post
+        // balances, so there is no "new" mint — but the pool's token is
+        // still discoverable. Without this the graduation chain can never
+        // link (pool side carries no mint).
+        let token = "PumpToken111";
+        let tx = json!({
+            "meta": {
+                "preTokenBalances": [
+                    { "mint": WRAPPED_SOL_MINT, "uiTokenAmount": {} },
+                    { "mint": token, "uiTokenAmount": {} }
+                ],
+                "postTokenBalances": [
+                    { "mint": WRAPPED_SOL_MINT, "uiTokenAmount": {} },
+                    { "mint": token, "uiTokenAmount": {} }
+                ]
+            }
+        });
+        assert_eq!(identify_token_mint(&tx).as_deref(), Some(token));
+    }
+
+    #[test]
+    fn identify_returns_none_when_only_wsol_moves() {
+        let tx = json!({
+            "meta": {
+                "preTokenBalances": [],
+                "postTokenBalances": [
+                    { "mint": WRAPPED_SOL_MINT, "uiTokenAmount": {} }
+                ]
+            }
+        });
+        assert!(identify_token_mint(&tx).is_none());
+    }
+
+    struct StubProvider {
+        tx: Option<serde_json::Value>,
+        mint_fails: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::provider::ChainProvider for StubProvider {
+        async fn next_event(&mut self) -> Result<crate::provider::LogNotification, crate::provider::ProviderError> {
+            unimplemented!("analysis never reads the stream")
+        }
+        async fn subscribe_program_logs(
+            &mut self,
+            _programs: &[&str],
+            _commitment: &str,
+        ) -> Result<(), crate::provider::ProviderError> {
+            Ok(())
+        }
+        async fn get_mint(
+            &mut self,
+            _mint: &str,
+        ) -> Result<Option<crate::provider::MintAccount>, crate::provider::ProviderError> {
+            if self.mint_fails {
+                return Err(crate::provider::ProviderError::Protocol(
+                    "mint account data is 395 bytes; expected at least 82 (SPL token layout)".into(),
+                ));
+            }
+            unimplemented!("only the failure path is exercised")
+        }
+        async fn get_holders(
+            &mut self,
+            _mint: &str,
+        ) -> Result<Vec<crate::provider::HolderAmount>, crate::provider::ProviderError> {
+            Ok(vec![])
+        }
+        async fn get_parsed_transaction(
+            &mut self,
+            _signature: &str,
+        ) -> Result<Option<serde_json::Value>, crate::provider::ProviderError> {
+            Ok(self.tx.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn undecodable_mint_account_still_yields_a_partial_analysis() {
+        // A Token-2022 mint the decoder cannot read (or any parse failure)
+        // must degrade to a partial verdict: keep the mint address, the
+        // deployer, and the wallet-history signal; say why the two
+        // mint-dependent signals have no verdict. It is NOT a transport
+        // failure — the socket stays healthy.
+        let mut provider = StubProvider {
+            mint_fails: true,
+            tx: Some(json!({
+                "transaction": { "message": { "accountKeys": [
+                    { "pubkey": "DeployerWallet111", "signer": true }
+                ] } },
+                "meta": {
+                    "preTokenBalances": [],
+                    "postTokenBalances": [
+                        { "mint": "NewMint111", "uiTokenAmount": {} }
+                    ]
+                }
+            })),
+        };
+        let event = crate::listener::LaunchEvent {
+            signature: "sig111".to_string(),
+            slot: 7,
+            program: crate::listener::PUMPFUN_PROGRAM.to_string(),
+            program_label: "Pump.fun".to_string(),
+            logs: vec![],
+            detected_unix_ms: 1_700_000_000_000,
+        };
+        let outcome =
+            analyze_launch(&mut provider, &event, 1_700_000_000_000, &|_| vec![]).await;
+        assert!(outcome.provider_ok, "parse failure is not a broken socket");
+        let analysis = outcome.analysis;
+        assert_eq!(analysis.mint.as_deref(), Some("NewMint111"));
+        assert_eq!(analysis.dev_wallet.as_deref(), Some("DeployerWallet111"));
+        let skipped: Vec<crate::risk::SignalKind> =
+            analysis.not_assessed.iter().map(|entry| entry.signal).collect();
+        assert!(skipped.contains(&crate::risk::SignalKind::MintFreezeAuthority));
+        assert!(skipped.contains(&crate::risk::SignalKind::HolderConcentration));
     }
 }
